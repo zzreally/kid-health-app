@@ -252,6 +252,13 @@ textarea.input { resize: vertical; }
   color: var(--danger); border-radius: 8px; padding: 8px 10px;
   font-size: 0.84rem; margin-top: 8px;
 }
+/* 三句话结论框（实时总结） */
+.sum-box {
+  background: var(--primary-light); border-radius: 8px;
+  padding: 9px 11px; margin-top: 8px; font-size: 0.85rem;
+  line-height: 1.65; color: var(--text, #26323d);
+}
+.sum-box b { color: var(--primary); }
 .cmp-wrap { overflow-x: auto; margin-top: 8px; }
 .cmp-table { border-collapse: collapse; width: 100%; font-size: 0.8rem; min-width: 420px; }
 .cmp-table th, .cmp-table td { border: 0.5px solid var(--border); padding: 6px 8px; text-align: left; vertical-align: top; }
