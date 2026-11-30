@@ -1179,7 +1179,9 @@ function noteToOpinion(id) {
 // ============================================================
 // 科普观点库
 // ============================================================
-let pendingOpPhotos = [];
+let pendingOpPhotos = [];  // [{dataUrl, pid?}] pid 存在 = 已在库中的截图（编辑时保留）
+let editingOpinionId = null;  // 非 null = 正在编辑这条科普观点
+let editingEduId = null;      // 非 null = 正在编辑这条教育观点
 
 const PLATFORMS = [
   { k: "douyin|v\\.douyin|iesdouyin", n: "抖音" },
@@ -1223,17 +1225,19 @@ const RISKY_TERMS = [
 function renderOpinions() {
   const el = document.getElementById("page-opinions");
   const list = DB.opinions.slice().sort((a, b) => b.date.localeCompare(a.date));
+  const editing = editingOpinionId ? DB.opinions.find((x) => x.id === editingOpinionId) : null;
   el.innerHTML = `
     ${freeNoteCard("fn-op")}
 
     <div class="card">
-      <div class="card-head">收藏一条科普观点</div>
-      <div class="hint">粘贴视频/文章链接、截图，或把观点内容写进来。保存时自动识别医院、医生/博主、日期，并对照内置官方诊疗指南生成对比表（需警惕的说法重点标红）。</div>
-      <input id="op-link" class="input" placeholder="链接（选填）：视频/文章 URL，可长按粘贴">
-      <textarea id="op-content" class="input" rows="3" placeholder="观点内容（必填）：粘贴文案/字幕/截图里的文字，或自己的摘录"></textarea>
+      <div class="card-head">${editing ? "✏️ 编辑这条观点（改完点「更新保存」）" : "收藏一条科普观点"}</div>
+      <div class="hint">粘贴视频/文章链接、截图，或把观点内容写进来。保存时自动识别医院、医生/博主、日期，并对照内置官方诊疗指南生成对比表（需警惕的说法重点标红）。<b>输入内容时下方会实时生成三句话结论预览。</b></div>
+      <input id="op-link" class="input" placeholder="链接（选填）：视频/文章 URL，可长按粘贴" value="${editing ? esc(editing.link || "") : ""}">
+      <textarea id="op-content" class="input" rows="3" placeholder="观点内容（必填）：粘贴文案/字幕/截图里的文字，或自己的摘录" oninput="updateOpSummaryPreview()">${editing ? esc(editing.content || "") : ""}</textarea>
+      <div id="op-sum-preview" class="sum-box hidden"></div>
       <div class="row2">
-        <input id="op-source-name" class="input" placeholder="医生/博主名称">
-        <input id="op-source-org" class="input" placeholder="医院/机构/平台">
+        <input id="op-source-name" class="input" placeholder="医生/博主名称" value="${editing ? esc(editing.sourceName || "") : ""}">
+        <input id="op-source-org" class="input" placeholder="医院/机构/平台" value="${editing ? esc(editing.sourceOrg || "") : ""}">
       </div>
       <div class="row2">
         <select id="op-source-type" class="input">
@@ -1241,32 +1245,119 @@ function renderOpinions() {
           <option value="自媒体博主">自媒体博主</option>
           <option value="其他来源">其他来源</option>
         </select>
-        <input id="op-date" class="input" type="date" value="${fmtDate(new Date().toISOString())}">
+        <input id="op-date" class="input" type="date" value="${editing ? editing.date : fmtDate(new Date().toISOString())}">
       </div>
-      <input id="op-topic" class="input" placeholder="针对症状/主题，如：发热、手足口（可留空自动识别）">
-      <label class="btn btn-file">📷 视频/文章截图（选填，可多张）
+      <input id="op-topic" class="input" placeholder="针对症状/主题，如：发热、手足口（可留空自动识别）" value="${editing ? esc(editing.topic || "") : ""}" oninput="updateOpSummaryPreview()">
+      <label class="btn btn-file">📷 视频/文章截图（选填，可多张${editing ? "，可删除已有截图" : ""}）
         <input type="file" accept="image/*" multiple id="op-photos" onchange="onOpPhotoPick(this)">
       </label>
       <div id="op-photo-preview" class="photo-row"></div>
       <div class="quick-links">
         <button class="btn" onclick="autoFillOpinion()">🔍 智能识别</button>
-        <button class="btn btn-primary" onclick="addOpinion()">💾 保存并生成对比</button>
+        <button class="btn btn-primary" onclick="addOpinion()">${editing ? "💾 更新保存" : "💾 保存并生成对比"}</button>
+        ${editing ? `<button class="btn" onclick="cancelOpinionEdit()">✕ 取消编辑</button>` : ""}
       </div>
+      ${editing ? `<div class="hint">原始记录时间 ${fmtDate(editing.createdAt)}，更新后保留原时间并标注修改时间。</div>` : ""}
     </div>
 
     <div id="opinion-list">
       ${list.map((op) => renderOpinionItem(op)).join("") || "<div class='hint'>还没有收藏观点。看到医生/博主的科普视频随手记一条，以后不用重复翻找。</div>"}
     </div>
   `;
+  document.getElementById("op-source-type").value = editing ? (editing.sourceType || "其他来源") : "医生";
   document.querySelectorAll("#page-opinions .photo-thumb[data-pid]").forEach(async (img) => {
     const d = await getPhoto(img.dataset.pid);
     if (d) img.src = d;
   });
+  renderOpPhotoPreview();
+  if (editing) updateOpSummaryPreview();
+}
+
+// 科普观点：输入时实时生成三句话结论预览
+function updateOpSummaryPreview() {
+  const box = document.getElementById("op-sum-preview");
+  if (!box) return;
+  const content = document.getElementById("op-content").value.trim();
+  const topic = document.getElementById("op-topic").value.trim();
+  if (!content) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+  const sents = summarizeOpinion3({ content, topic });
+  box.classList.remove("hidden");
+  box.innerHTML = sents.length
+    ? "<b>📝 三句话结论（实时预览）</b><br>" + sents.map((s, i) => `${"①②③"[i]} ${esc(s)}`).join("<br>")
+    : "📝 内容太短，再写一两句就能生成结论。";
 }
 
 function opinionSentences(op) {
   return [op.topic || "", op.content || ""].join("。")
     .split(/[。！？!?;\n；]+/).map((s) => s.trim()).filter((s) => s.length > 1);
+}
+
+// ============================================================
+// 三句话结论引擎（本机内置，实时计算，无需联网）
+// 原理：拆句 → 按「位置/长度/主题命中/数字/关键动作词/风险词」打分 → 取前3句按原顺序输出
+// ============================================================
+const SUMMARY_ACTION_RE = /(应该|建议|需要|必须|不要|不能|记得|注意|警惕|关键|核心|重点|因为|所以|会导致|效果|方法|秘诀|先|再|最后)/;
+const SUMMARY_NUM_RE = /\d/;
+
+function splitSentences(text) {
+  return String(text || "")
+    .split(/[。！？!?;\n；…]+/)
+    .map((s) => s.trim().replace(/^[①②③④⑤⑥⑦⑧⑨⑩\-–—·\s]+/, ""))
+    .filter((s) => s.length > 1);
+}
+
+function scoreSentence(s, idx, topic) {
+  let score = 0;
+  if (idx === 0) score += 3;            // 首句通常是结论
+  else if (idx <= 2) score += 1.5;
+  const len = s.length;
+  if (len >= 10 && len <= 60) score += 2; // 长度适中更易读
+  else if (len > 60) score += 0.5;
+  if (topic && s.includes(topic)) score += 2;
+  if (SUMMARY_NUM_RE.test(s)) score += 1;   // 含数字（剂量/月龄/天数/比例）多为干货
+  if (SUMMARY_ACTION_RE.test(s)) score += 1.5;
+  if (RISKY_TERMS.some((r) => s.includes(r.t))) score += 2; // 风险提醒优先入结论
+  return score;
+}
+
+// 科普观点 → 最多3句结论（按原文顺序输出）
+function summarizeOpinion3(op) {
+  const raw = splitSentences(op.content);
+  if (!raw.length) return [];
+  return raw
+    .map((s, i) => ({ s, i, score: scoreSentence(s, i, op.topic) }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3)
+    .sort((a, b) => a.i - b.i)
+    .map((x) => (x.s.length > 70 ? x.s.slice(0, 68) + "…" : x.s));
+}
+
+// 教育观点 → 三句话结构化结论：核心 / 归属 / 同类
+function eduItemSummary(o, list) {
+  const core = o.text.length > 60 ? o.text.slice(0, 57) + "…" : o.text;
+  const label = o.tags.length ? o.tags.map((k) => eduTagMeta(k).label).join("、") : "待归类（可点「改分类」手动归）";
+  const peers = list.filter((x) => x.id !== o.id && x.tags.some((t) => o.tags.includes(t)))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const s3 = peers.length
+    ? `同类观点已有 ${peers.length} 条，最近一条（${fmtDate(peers[0].date)}）：${peers[0].text.length > 24 ? peers[0].text.slice(0, 22) + "…" : peers[0].text}`
+    : "这是该主题下的第一条观点";
+  return [`核心：${core}`, `归属：${label}`, s3];
+}
+
+// 教育观点库整体 → 实时三句话总结（随录入/修改/删除自动刷新）
+function eduOverallSummary(list, counts) {
+  if (!list.length) return [];
+  const sortedTags = Object.entries(counts).filter(([k]) => k !== "_none").sort((a, b) => b[1] - a[1]);
+  const s1 = `共收录 ${list.length} 条教育观点${sortedTags.length ? `，最关注「${eduTagMeta(sortedTags[0][0]).label}」（${sortedTags[0][1]} 条）` : ""}。`;
+  const s2 = sortedTags.length
+    ? `覆盖 ${sortedTags.length} 个主题：${sortedTags.slice(0, 4).map(([k, n]) => `${eduTagMeta(k).label} ${n} 条`).join("、")}${sortedTags.length > 4 ? " 等" : ""}。`
+    : "全部观点暂未归类，建议点「改分类」手动归入主题。";
+  const untagged = counts._none || 0;
+  const latest = list[0];
+  const s3 = untagged
+    ? `另有 ${untagged} 条待归类，归类后总结会更准确。`
+    : `最新一条关于「${latest.text.length > 20 ? latest.text.slice(0, 18) + "…" : latest.text}」（${fmtDate(latest.date)}）。`;
+  return [s1, s2, s3];
 }
 
 function buildComparison(op) {
@@ -1291,16 +1382,19 @@ function buildComparison(op) {
 
 function renderOpinionItem(op) {
   const cmp = buildComparison(op);
+  const summary = summarizeOpinion3(op);
   return `
     <div class="card opinion-card">
       <div class="li-head">
         <b>${esc(op.sourceName || "未记录来源")}</b>
         <span class="tag ${op.sourceType === "医生" ? "tag-doctor" : "tag-influencer"}">${esc(op.sourceType)}</span>
       </div>
-      <div class="li-sub">${esc(op.sourceOrg || "未记录机构")} · 针对：${esc(op.topic || "未识别主题")} · ${fmtDate(op.date)}</div>
-      ${op.link ? `<div class="li-sub"><a href="${esc(op.link)}" target="_blank" rel="noopener" style="word-break:break-all">🔗 原链接</a></div>` : ""}
-      <div class="op-content">${esc(op.content)}</div>
+      <div class="li-sub">${esc(op.sourceOrg || "未记录机构")} · 针对：${esc(op.topic || "未识别主题")} · ${fmtDate(op.date)}${op.updatedAt ? ` · 修改于 ${fmtDate(op.updatedAt)}` : ""}</div>
+      ${summary.length ? `<div class="sum-box"><b>📝 三句话结论</b><br>${summary.map((s, i) => `${"①②③"[i]} ${esc(s)}`).join("<br>")}</div>` : ""}
+      <div class="food-head" onclick="this.nextElementSibling.classList.toggle('open')"><span>📄 原文全文</span><span class="arrow">▾</span></div>
+      <div class="food-body"><div class="op-content">${esc(op.content)}</div></div>
       ${(op.photoIds || []).length ? `<div class="photo-row">${op.photoIds.map((pid) => `<img class="photo-thumb" data-pid="${pid}" onclick="viewPhoto('${pid}')" alt="截图">`).join("")}</div>` : ""}
+      ${op.link ? `<div class="li-sub"><a href="${esc(op.link)}" target="_blank" rel="noopener" style="word-break:break-all">🔗 原链接</a></div>` : ""}
       ${cmp.risky.length ? `<div class="risky-box">⚠️ <b>重点核对</b>：观点中提到「${cmp.risky.map((r) => esc(r.t)).join("、")}」——${cmp.risky.map((r) => esc(r.msg)).join("；")}。</div>` : ""}
       ${cmp.tables.length ? cmp.tables.map((t) => `
         <div class="food-item">
@@ -1318,7 +1412,7 @@ function renderOpinionItem(op) {
             <div class="hint">判定基于本机内置指南要点与关键词匹配，仅供快速对照记忆；分歧处请以官方指南原文和主治医生为准。</div>
           </div>
         </div>`).join("") : `<div class="hint">未匹配到内置指南主题（发热/流感/手足口/腹泻/咳嗽/呕吐/皮疹/感冒），如有对应健康记录可在其「关联指南」里查看要点。</div>`}
-      <div class="li-actions"><button class="btn-mini" onclick='deleteRecord("opinions","${op.id}")'>删除</button></div>
+      <div class="li-actions"><button class="btn-mini" onclick="editOpinion('${op.id}')">✏️ 编辑</button><button class="btn-mini" onclick='deleteRecord("opinions","${op.id}")'>删除</button></div>
     </div>`;
 }
 
@@ -1328,7 +1422,7 @@ function onOpPhotoPick(input) {
   files.forEach(async (f) => {
     try {
       const dataUrl = await compressImage(f);
-      pendingOpPhotos.push(dataUrl);
+      pendingOpPhotos.push({ dataUrl });
       renderOpPhotoPreview();
     } catch (e) {
       toast("截图处理失败", false);
@@ -1341,13 +1435,36 @@ function renderOpPhotoPreview() {
   const box = document.getElementById("op-photo-preview");
   if (!box) return;
   box.innerHTML = pendingOpPhotos
-    .map((p, i) => `<div class="pv-wrap"><img src="${p}"><button class="pv-del" onclick="removeOpPending(${i})">×</button></div>`)
+    .map((p, i) => `<div class="pv-wrap"><img src="${p.dataUrl}" data-pid="${p.pid || ""}"><button class="pv-del" onclick="removeOpPending(${i})">×</button></div>`)
     .join("");
 }
 
 function removeOpPending(i) {
   pendingOpPhotos.splice(i, 1);
   renderOpPhotoPreview();
+}
+
+// 进入编辑：把已有截图读出来放进预览，其余字段回填表单
+async function editOpinion(id) {
+  const op = DB.opinions.find((x) => x.id === id);
+  if (!op) return;
+  editingOpinionId = id;
+  pendingOpPhotos = [];
+  for (const pid of op.photoIds || []) {
+    try {
+      const d = await getPhoto(pid);
+      if (d) pendingOpPhotos.push({ dataUrl: d, pid });
+    } catch (e) { /* 读不到就跳过 */ }
+  }
+  renderOpinions();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function cancelOpinionEdit() {
+  editingOpinionId = null;
+  pendingOpPhotos = [];
+  renderOpinions();
+  toast("已取消编辑");
 }
 
 function autoFillOpinion() {
@@ -1395,32 +1512,57 @@ function autoFillOpinion() {
 async function addOpinion() {
   const content = document.getElementById("op-content").value.trim();
   if (!content) return toast("请填写观点内容", false);
+  // 截图：编辑中已入库的保留原 pid，新图分配新 pid；编辑时被删掉的旧图从库里清除
   const photoIds = [];
   for (let i = 0; i < pendingOpPhotos.length; i++) {
+    const p = pendingOpPhotos[i];
+    if (p.pid) { photoIds.push(p.pid); continue; }
     const pid = uid() + "_op" + i;
     try {
-      await putPhoto(pid, pendingOpPhotos[i]);
+      await putPhoto(pid, p.dataUrl);
       photoIds.push(pid);
     } catch (e) {
       toast("截图保存失败", false);
     }
   }
-  DB.opinions.push({
-    id: uid(),
-    link: document.getElementById("op-link").value.trim(),
-    content,
-    sourceName: document.getElementById("op-source-name").value.trim(),
-    sourceOrg: document.getElementById("op-source-org").value.trim(),
-    sourceType: document.getElementById("op-source-type").value,
-    date: document.getElementById("op-date").value || fmtDate(new Date().toISOString()),
-    topic: document.getElementById("op-topic").value.trim(),
-    photoIds,
-    createdAt: new Date().toISOString(),
-  });
+  const editing = editingOpinionId ? DB.opinions.find((x) => x.id === editingOpinionId) : null;
+  if (editing) {
+    // 编辑模式：更新原记录，保留原始创建时间；被移除的旧截图删掉
+    (editing.photoIds || []).forEach((oldPid) => { if (!photoIds.includes(oldPid)) deletePhoto(oldPid); });
+    Object.assign(editing, {
+      link: document.getElementById("op-link").value.trim(),
+      content,
+      sourceName: document.getElementById("op-source-name").value.trim(),
+      sourceOrg: document.getElementById("op-source-org").value.trim(),
+      sourceType: document.getElementById("op-source-type").value,
+      date: document.getElementById("op-date").value || fmtDate(new Date().toISOString()),
+      topic: document.getElementById("op-topic").value.trim(),
+      photoIds,
+      updatedAt: new Date().toISOString(),
+    });
+    editingOpinionId = null;
+    saveDB();
+    renderOpinions();
+    toast("已更新 ✓ 三句话结论已同步刷新");
+  } else {
+    // 新建模式
+    DB.opinions.push({
+      id: uid(),
+      link: document.getElementById("op-link").value.trim(),
+      content,
+      sourceName: document.getElementById("op-source-name").value.trim(),
+      sourceOrg: document.getElementById("op-source-org").value.trim(),
+      sourceType: document.getElementById("op-source-type").value,
+      date: document.getElementById("op-date").value || fmtDate(new Date().toISOString()),
+      topic: document.getElementById("op-topic").value.trim(),
+      photoIds,
+      createdAt: new Date().toISOString(),
+    });
+    saveDB();
+    renderOpinions();
+    toast("已保存 ✓ 三句话结论已生成，点条目可看原文全文与指南对比");
+  }
   pendingOpPhotos = [];
-  saveDB();
-  renderOpinions();
-  toast("已保存 ✓ 点开条目内的「指南对比」查看对照表");
 }
 
 // ============================================================
@@ -1447,6 +1589,7 @@ function eduTagMeta(key) {
 function renderEdu() {
   const el = document.getElementById("page-edu");
   const list = DB.eduOpinions.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const editing = editingEduId ? DB.eduOpinions.find((x) => x.id === editingEduId) : null;
 
   // 分类统计
   const counts = {};
@@ -1454,35 +1597,48 @@ function renderEdu() {
   const untagged = counts._none || 0;
   const topTag = Object.entries(counts).filter(([k]) => k !== "_none").sort((a, b) => b[1] - a[1])[0];
   const topMeta = topTag ? eduTagMeta(topTag[0]) : null;
+  const overall = eduOverallSummary(list, counts);
 
   const groupCard = (meta, items) => `
     <div class="card">
       <div class="card-head">${meta.icon} ${esc(meta.label)}（${items.length}）</div>
-      ${items.map((o) => `
+      ${items.map((o) => {
+        const s = eduItemSummary(o, list);
+        return `
         <div class="list-item">
-          <div class="li-sub">${esc(o.text)}</div>
-          <div class="li-sub muted">${fmtDate(o.date)}${o.note ? " · " + esc(o.note) : ""}${o.tags.length ? " · 标签：" + o.tags.map((k) => eduTagMeta(k).label).join("、") : " · 待归类"}</div>
+          <div class="sum-box"><b>📝 三句话结论</b><br>${s.map((x, i) => `${"①②③"[i]} ${esc(x)}`).join("<br>")}</div>
+          <div class="food-head" onclick="this.nextElementSibling.classList.toggle('open')"><span>📄 原文 / 备注</span><span class="arrow">▾</span></div>
+          <div class="food-body">
+            <div class="li-sub">${esc(o.text)}</div>
+            <div class="li-sub muted">${fmtDate(o.date)}${o.note ? " · " + esc(o.note) : ""}${o.updatedAt ? " · 修改于 " + fmtDate(o.updatedAt) : ""}${o.tags.length ? " · 标签：" + o.tags.map((k) => eduTagMeta(k).label).join("、") : " · 待归类"}</div>
+          </div>
           <div class="li-actions">
-            <button class="btn-mini" onclick="editEduTags('${o.id}')">✏️ 改分类</button>
+            <button class="btn-mini" onclick="editEduOpinion('${o.id}')">✏️ 编辑</button>
+            <button class="btn-mini" onclick="editEduTags('${o.id}')">🏷️ 改分类</button>
             <button class="btn-mini" onclick='deleteRecord("eduOpinions","${o.id}")'>删除</button>
           </div>
-        </div>`).join("")}
+        </div>`;
+      }).join("")}
     </div>`;
 
   el.innerHTML = `
     ${freeNoteCard("fn-edu")}
 
     <div class="card">
-      <div class="card-head">💡 收集教育观点（自动整理归类）</div>
-      <div class="hint">想到什么写什么：别人的方法、书里/视频里的观点、你自己的决定。保存时自动分类到下方主题组，一条观点可属于多个主题；分类随时可手动改。</div>
-      <textarea id="edu-text" class="input" rows="3" placeholder="如：白羊座孩子学数学要做重复性题海战术，同类型题给10-100道且每道不一样 / 要关注孩子的感受、尊重孩子 / 睡前固定亲子共读20分钟…" oninput="updateEduPreview()"></textarea>
+      <div class="card-head">${editing ? "✏️ 编辑这条教育观点（改完点「更新保存」）" : "💡 收集教育观点（自动整理归类）"}</div>
+      <div class="hint">想到什么写什么：别人的方法、书里/视频里的观点、你自己的决定。保存时自动分类到下方主题组，一条观点可属于多个主题；<b>输入时下方实时生成三句话结论预览</b>；已有观点点「✏️ 编辑」可修改后重新保存。</div>
+      <textarea id="edu-text" class="input" rows="3" placeholder="如：白羊座孩子学数学要做重复性题海战术，同类型题给10-100道且每道不一样 / 要关注孩子的感受、尊重孩子 / 睡前固定亲子共读20分钟…" oninput="updateEduPreview()">${editing ? esc(editing.text) : ""}</textarea>
       <div id="edu-preview" class="hint hidden"></div>
-      <button class="btn btn-primary" onclick="addEduOpinion()">💾 保存并自动分类</button>
+      <div class="quick-links">
+        <button class="btn btn-primary" onclick="addEduOpinion()">${editing ? "💾 更新保存" : "💾 保存并自动分类"}</button>
+        ${editing ? `<button class="btn" onclick="cancelEduEdit()">✕ 取消编辑</button>` : ""}
+      </div>
     </div>
 
     <div class="card">
-      <div class="card-head">📊 整理总结（共 ${list.length} 条观点）</div>
-      ${topTag ? `<div class="li-sub">你关注最多的是：<b>${topMeta.icon} ${esc(topMeta.label)}</b>（${topTag[1]} 条）。各主题分布 ↓ 点击展开该组观点。</div>` : `<div class="hint">还没有教育观点，在上面输入第一条试试。</div>`}
+      <div class="card-head">📊 整理总结（共 ${list.length} 条观点）· 实时更新</div>
+      ${overall.length ? `<div class="sum-box"><b>📝 三句话结论</b><br>${overall.map((s, i) => `${"①②③"[i]} ${esc(s)}`).join("<br>")}</div>` : `<div class="hint">还没有教育观点，在上面输入第一条试试。</div>`}
+      ${topTag ? `<div class="li-sub">你关注最多的是：<b>${topMeta.icon} ${esc(topMeta.label)}</b>（${topTag[1]} 条）。各主题分布 ↓ 点击展开该组观点。</div>` : ""}
       ${EDU_TAGS.filter((t) => counts[t.key]).length ? `<div class="chips">${EDU_TAGS.filter((t) => counts[t.key]).map((t) => `<span class="chip">${t.icon} ${esc(t.label)} · ${counts[t.key]}</span>`).join("")}</div>` : ""}
       ${untagged ? `<div class="hint">另有 ${untagged} 条待归类观点（列表底部），可点「改分类」手动归类。</div>` : ""}
     </div>
@@ -1494,33 +1650,65 @@ function renderEdu() {
   `;
 }
 
+// 教育观点：输入时实时预览「三句话结论」（按尚未保存的文本估算）
 function updateEduPreview() {
   const box = document.getElementById("edu-preview");
   if (!box) return;
   const text = document.getElementById("edu-text").value.trim();
   if (!text) { box.classList.add("hidden"); box.innerHTML = ""; return; }
-  const keys = autoTagEdu(text);
   box.classList.remove("hidden");
-  box.innerHTML = keys.length
-    ? "🔍 自动归类预览：" + keys.map((k) => eduTagMeta(k).icon + " " + esc(eduTagMeta(k).label)).join("、")
-    : "🔍 未匹配到已有分类，保存后将放入「待归类」，可点「改分类」手动归类。";
+  const keys = autoTagEdu(text);
+  const core = text.length > 60 ? text.slice(0, 57) + "…" : text;
+  const tagLine = keys.length
+    ? keys.map((k) => eduTagMeta(k).icon + " " + esc(eduTagMeta(k).label)).join("、")
+    : "待归类（保存后可手动改分类）";
+  box.innerHTML = `<div class="sum-box"><b>📝 三句话结论（实时预览）</b><br>① 核心：${esc(core)}<br>② 归属：${tagLine}<br>③ 保存后自动与同类观点关联</div>`;
 }
 
 function addEduOpinion() {
   const text = document.getElementById("edu-text").value.trim();
   if (!text) return toast("先写点什么吧", false);
   const tags = autoTagEdu(text);
-  DB.eduOpinions.push({
-    id: uid(), text,
-    date: fmtDate(new Date().toISOString()),
-    tags, note: "",
-    createdAt: new Date().toISOString(),
-  });
-  saveDB();
+  const editing = editingEduId ? DB.eduOpinions.find((x) => x.id === editingEduId) : null;
+  if (editing) {
+    // 编辑模式：更新原文并按新文本重算自动分类（之后仍可手动改分类）
+    editing.text = text;
+    editing.tags = tags;
+    editing.updatedAt = new Date().toISOString();
+    editingEduId = null;
+    saveDB();
+    renderEdu();
+    toast("已更新 ✓ 三句话结论与总结已同步刷新");
+  } else {
+    DB.eduOpinions.push({
+      id: uid(), text,
+      date: fmtDate(new Date().toISOString()),
+      tags, note: "",
+      createdAt: new Date().toISOString(),
+    });
+    saveDB();
+    renderEdu();
+    toast(tags.length
+      ? "已保存 ✓ 自动归入：" + tags.map((k) => eduTagMeta(k).label).join("、")
+      : "已保存 ✓（待归类，可点「改分类」手动归类）");
+  }
+}
+
+// 进入编辑：原文回填输入框，滚动到顶部
+function editEduOpinion(id) {
+  const o = DB.eduOpinions.find((x) => x.id === id);
+  if (!o) return;
+  editingEduId = id;
   renderEdu();
-  toast(tags.length
-    ? "已保存 ✓ 自动归入：" + tags.map((k) => eduTagMeta(k).label).join("、")
-    : "已保存 ✓（待归类，可点「改分类」手动归类）");
+  window.scrollTo({ top: 0, behavior: "smooth" });
+  const ta = document.getElementById("edu-text");
+  if (ta) updateEduPreview();
+}
+
+function cancelEduEdit() {
+  editingEduId = null;
+  renderEdu();
+  toast("已取消编辑");
 }
 
 function editEduTags(id) {
